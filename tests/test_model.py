@@ -20,6 +20,7 @@ from agent.model import (
     split_mask,
     split_obs,
 )
+from agent.model import main as model_main
 
 G = OBS_DIM - 15  # start of the global features
 
@@ -51,6 +52,14 @@ def test_parameter_count_is_within_budget(policy):
     n = param_count(policy)
     assert n == 847_619  # the number quoted in the README and EVALUATION.md
     assert n < PARAM_LIMIT
+
+
+def test_param_budget_cli_fails_when_the_model_is_too_big(capsys):
+    # `python -m agent.model` is CI's "Parameter budget" gate: it must exit non-zero over the limit.
+    assert model_main() == 0
+    assert "OK" in capsys.readouterr().out
+    assert model_main({"d": 1024, "layers": 1, "heads": 4, "ff": 4096}) == 1
+    assert "TOO BIG" in capsys.readouterr().out
 
 
 def test_random_init_is_seeded_and_reproducible():

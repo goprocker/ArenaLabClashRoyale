@@ -87,6 +87,15 @@ def test_dashboard_shows_rubric_evidence(app):
     assert any("Training" in h for h in headers)
 
 
+def test_reference_values_are_not_coloured_as_changes(app):
+    # "untrained: 36.8%" is a reference, not a gain or a loss: no red/green colour or arrow.
+    refs = [m for m in app.metric if m.label in ("vs random bot", "vs scripted bot")]
+    assert len(refs) == 2
+    for m in refs:
+        assert m.proto.delta.startswith("untrained:")
+        assert m.proto.color == type(m.proto).GRAY
+
+
 def test_accessibility_single_h1_and_ordered_headings(app):
     assert len(app.title) == 1  # exactly one page-level heading
     assert len(app.header) >= 3 and len(app.subheader) >= 1

@@ -15,6 +15,7 @@ tokens + wait logit, detached value head, split play/wait vs card decoding.
 
 from __future__ import annotations
 
+import sys
 from typing import Any
 
 import torch
@@ -223,10 +224,15 @@ def device() -> torch.device:
     return torch.device("mps" if torch.backends.mps.is_available() else "cuda" if torch.cuda.is_available() else "cpu")
 
 
-if __name__ == "__main__":
-    m = Policy()
+def main(config: dict[str, Any] | None = None) -> int:
+    """Print the parameter count and run one smoke action; exit code 1 if over PARAM_LIMIT.
+
+    CI runs this as its "Parameter budget" step, so a model over the PS-AI-02 limit fails the build.
+    """
+    m = Policy(**(config or {}))
     n = param_count(m)
-    verdict = "OK" if n < PARAM_LIMIT else "TOO BIG"
+    within = n < PARAM_LIMIT
+    verdict = "OK" if within else "TOO BIG"
     print(f"Policy params: {n:,} ({n / 1e6:.3f} M), {n / PARAM_LIMIT:.1%} of the {PARAM_LIMIT:,} limit: {verdict}")
     obs = torch.zeros(3, OBS_DIM)
     obs[:, 384 + 10 : 384 + 15] = 1
@@ -234,5 +240,10 @@ if __name__ == "__main__":
     mask = torch.zeros(3, N_ACTIONS, dtype=torch.bool)
     mask[:, 0] = True
     mask[:, 1 + 17 * 18 : 1 + TILES] = True
-    a, p, c = m.act(obs, mask)
+    a, p, _c = m.act(obs, mask)
     print("smoke act:", a.tolist(), "gate probs:", p[0].tolist())
+    return 0 if within else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

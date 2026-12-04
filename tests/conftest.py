@@ -16,7 +16,9 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-SIM_READY = (ROOT / "vendor" / "sim").exists() and (ROOT / "node_modules" / ".bin" / "tsx").exists()
+from sim.env import simulator_installed  # noqa: E402 - needs ROOT on sys.path first
+
+SIM_READY = simulator_installed()
 SIM_MODULES = {"test_sim.py", "test_pipeline.py"}
 SIM_TESTS = {"test_python_mask_matches_server_mask"}
 

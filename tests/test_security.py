@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pickle
+import tomllib
 
 import pytest
 import torch
@@ -99,6 +100,14 @@ def test_local_stream_url_is_accepted():
 def test_env_rejects_unknown_enemy_mode_before_starting_processes():
     with pytest.raises(ValueError, match="enemy must be one of"):
         CREnv(2, 1, enemy="remote-api")
+
+
+def test_dashboard_listens_on_localhost_only():
+    # The dashboard can start phone matches, so `streamlit run` must not listen on every interface.
+    cfg = tomllib.loads((common.ROOT / ".streamlit" / "config.toml").read_text(encoding="utf-8"))
+    assert cfg["server"]["address"] == "127.0.0.1"
+    assert cfg["server"]["headless"] is True
+    assert cfg["browser"]["gatherUsageStats"] is False
 
 
 @pytest.mark.parametrize("args", [(4, 0, 0), (0, 18, 0), (0, 0, 32), (-1, 0, 0)])

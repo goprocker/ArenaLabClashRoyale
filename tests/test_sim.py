@@ -7,6 +7,7 @@ from sim.env import (
     N_ACTIONS,
     OBS_DIM,
     CREnv,
+    _Worker,
     decode_action,
     encode_action,
     random_masked_actions,
@@ -117,3 +118,14 @@ def test_teacher_actions_are_legal():
             plays += (t > 0).sum()
             _obs, mask, *_ = e.step(t)
         assert plays > 20
+
+
+def test_dead_worker_is_reported_with_its_exit_code():
+    # stderr goes to a file, not an unread pipe; when a worker dies its exit code and stderr tail are reported.
+    w = _Worker()
+    w.p.kill()
+    w.p.wait(timeout=10)
+    with pytest.raises(RuntimeError, match="sim server died"):
+        w.recv()
+    w.close()
+    assert w.stderr.closed

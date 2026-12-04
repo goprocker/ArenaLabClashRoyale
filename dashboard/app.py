@@ -2,6 +2,9 @@
 
     streamlit run dashboard/app.py        # http://127.0.0.1:8501
 
+Run it from the repository root so Streamlit picks up .streamlit/config.toml (localhost only,
+headless, no usage statistics).
+
 Reads runs/metrics.jsonl (training), runs/eval_baselines*.json (held-out results) and, while the
 agent is playing on a phone, runs/live_state.json and runs/live.jsonl. Every chart has a table or a
 sentence next to it with the same information, so nothing depends on seeing colour or the chart.
@@ -105,15 +108,31 @@ def render_final_results() -> None:
     random_row = res[res["Opponent"] == data.OPPONENT_LABEL["random"]]
     bot_row = res[res["Opponent"] == data.OPPONENT_LABEL["bot"]]
     c1, c2, c3 = st.columns(3)
+    # The "untrained" line is a reference value, not a change, so it is shown without an up/down
+    # arrow or a red/green colour (delta_color="off").
     if not random_row.empty:
         r = random_row.iloc[0]
-        c1.metric("vs random bot", f"{r['Final model']:.1%}", f"untrained: {r['Untrained (epoch 0)']:.1%}")
+        c1.metric(
+            "vs random bot", f"{r['Final model']:.1%}", f"untrained: {r['Untrained (epoch 0)']:.1%}", delta_color="off"
+        )
     if not bot_row.empty:
         r = bot_row.iloc[0]
-        c2.metric("vs scripted bot", f"{r['Final model']:.1%}", f"untrained: {r['Untrained (epoch 0)']:.1%}")
+        c2.metric(
+            "vs scripted bot",
+            f"{r['Final model']:.1%}",
+            f"untrained: {r['Untrained (epoch 0)']:.1%}",
+            delta_color="off",
+        )
     latency = data.read_json(data.LATENCY)
     if latency:
-        c3.metric("Decision time (1 CPU thread)", f"{latency['ms_mean']:.2f} ms", f"p95 {latency['ms_p95']:.2f} ms")
+        c3.metric(
+            f"Model inference per decision (1 CPU thread, {latency.get('machine', '?')})",
+            f"{latency['ms_mean']:.2f} ms",
+            f"p95 {latency['ms_p95']:.2f} ms",
+            delta_color="off",
+            help="Policy network only. Screen capture and screen reading on the phone take longer; "
+            "see the live play log below.",
+        )
     st.dataframe(
         res.style.format({"Untrained (epoch 0)": "{:.1%}", "Final model": "{:.1%}"}, na_rep="-"),
         hide_index=True,

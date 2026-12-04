@@ -3,7 +3,9 @@
 **PS-AI-02 — Build & train a deep learning model from scratch to play Clash Royale.** An 847,619-parameter
 Transformer policy that starts from random weights, learns by imitation and then reinforcement learning
 in a headless simulator, beats a random-move bot in **99.6%** of 1,000 held-out games, and plays live
-Training Camp matches on an Android phone in about 1 ms per decision.
+Training Camp matches on an Android phone. The network itself needs about 1.2 ms per decision on one CPU
+thread of an Apple Silicon (arm64) Mac and about 4.8 ms on an x86-64 Windows laptop (model inference
+only; screen capture and screen reading on the phone take longer).
 
 [![CI](https://github.com/NINJA981/arena-lab-clash-royale-rl/actions/workflows/ci.yml/badge.svg)](https://github.com/NINJA981/arena-lab-clash-royale-rl/actions/workflows/ci.yml)
 ![params](https://img.shields.io/badge/parameters-847%2C619_(%3C10M)-blue)
@@ -107,7 +109,7 @@ problem statement forbids external AI APIs for decisions, and everything runs on
 | **Problem Statement Alignment** | Every requirement maps to working code and measured evidence (table above); held-out results and the epoch-0-to-final curve are on the dashboard | `EVALUATION.md`, `dashboard/app.py`, `runs/` |
 | **Code Quality** | One agent, clear packages (`agent/`, `sim/`, `live/`, `dashboard/`); ruff with pyflakes, bugbear, bandit and pyupgrade rules: 0 findings; type hints and docstrings on public functions; named constants; pure functions split out of training loops | `pyproject.toml`, `agent/train_ppo.py`, `dashboard/data.py` |
 | **Security** | Checkpoints load with `weights_only=True` from inside the repo only; screen-read input is sanitized; action and argument validation; HTML-safe dashboard; pinned dependencies, `pip-audit` and Dependabot; no secrets needed | [`SECURITY.md`](SECURITY.md), `agent/common.py`, `live/obs_builder.py` |
-| **Efficiency** | 847,619 parameters; 1.18 ms per decision on one CPU thread (p95 1.22 ms); tile head runs only on rows that play a card; ~120 simulated games/s across 8 workers; cached dashboard reads | `runs/latency.json`, `agent/model.py`, `sim/env.py` |
+| **Efficiency** | 847,619 parameters; model inference 1.18 ms per decision on one CPU thread of an Apple Silicon (arm64) Mac (p95 1.22 ms), 4.84 ms on an x86-64 Windows laptop with an AMD Ryzen 9 8940HX (p95 5.60 ms); tile head runs only on rows that play a card; ~120 simulated games/s across 8 workers; cached dashboard reads | `runs/latency.json`, `runs/latency_x86_64.json`, `agent/model.py`, `sim/env.py` |
 | **Testing** | 94 tests, 81% line coverage, CI on every push: model, security, input sanitization, training maths, dashboard rendering and accessibility, and end-to-end random-init → imitation → PPO → evaluation runs against the real simulator | `tests/`, `.github/workflows/ci.yml` |
 | **Accessibility** | Dashboard: one page heading and ordered sections, a text or table alternative for every chart, phases distinguished by marker shape as well as colour, alt text on images. Repo: one-command setup, pinned simulator source, clear errors when something is missing | `dashboard/app.py`, `tests/test_dashboard.py`, `scripts/setup.sh` |
 

@@ -6,8 +6,8 @@ Each row of the PS-AI-02 rubric, the claim made for **CR Agent**, the file that 
 
 | Claim | Evidence | Check |
 |---|---|---|
-| The policy is our own architecture: a board-as-tokens Transformer, d=128, 3 layers, 4 heads | `agent/model.py` (206 lines). The constructor only builds layers and loads nothing | read the file |
-| Training starts from random weights (`torch.manual_seed(0)`) | `agent/train_bc.py:95`. The trained BC weights sit 17.2 L2 from a fresh seed-0 network but 157–159 from seeds 1–3. The value head, which imitation does not train, is bit-identical to the seed-0 init | `python training_evidence/verify_training.py` (section 3); chart `training_evidence/charts/05_init_fingerprint.png` |
+| The policy is our own architecture: a board-as-tokens Transformer, d=128, 3 layers, 4 heads | `agent/model.py` (`Policy`). The constructor only builds layers and loads nothing | read the file |
+| Training starts from random weights (`torch.manual_seed(0)`) | `agent/train_bc.py`, `main()`: `torch.manual_seed(0)` runs before `Policy()` is built. The trained BC weights sit 17.2 L2 from a fresh seed-0 network but 157–159 from seeds 1–3. The value head, which imitation does not train, is bit-identical to the seed-0 init | `python training_evidence/verify_training.py` (section 3); chart `training_evidence/charts/05_init_fingerprint.png` |
 | The untrained network cannot play | Epoch-0 row in `runs/metrics.jsonl`: 0/200 wins. `runs/eval_baselines_init.json`: 4/1000 against the bot | open the files |
 | No pre-trained gameplay weights and no external AI APIs | Every training script builds `Policy()` or loads this repo's own checkpoints through one loader (`agent/common.py::load_checkpoint`, `weights_only=True`, repository paths only). Shipped checkpoint hashes are in `training_evidence/manifest.json` | `git grep -n "torch.load\|requests\|openai\|anthropic" -- agent live` |
 | Our own training code (imitation, PPO with masking and a KL penalty to BC, self-play) | `agent/train_bc.py`, `agent/train_ppo.py` | read the files |
@@ -41,7 +41,7 @@ Each row of the PS-AI-02 rubric, the claim made for **CR Agent**, the file that 
 | Claim | Evidence | Check |
 |---|---|---|
 | **847,619 parameters**, 8.5% of the 10M budget | `agent/model.py` | `python -m agent.model` |
-| Fast: **1.18 ms per decision** (1 CPU thread, mean of 1,000, p95 1.22 ms); about 120 simulated games/s with 8 workers; a PPO epoch takes about 80 s | `runs/latency.json`; `README.md` | `python -m agent.bench_latency` |
+| Fast model: **1.18 ms per decision** for model inference only (1 CPU thread, Apple Silicon (arm64) Mac, mean of 1,000, p95 1.22 ms) and 4.84 ms on an x86-64 Windows laptop (AMD Ryzen 9 8940HX, p95 5.60 ms). Screen capture and screen reading are not included; the live loop logs its end-to-end time per decision in `runs/live.jsonl`. About 120 simulated games/s with 8 workers; a PPO epoch takes about 80 s | `runs/latency.json` (arm64), `runs/latency_x86_64.json` (x86-64); `README.md` | `python -m agent.bench_latency --out latency_<machine>.json` |
 | The dashboard shows the 1,000-game held-out results, win rate by epoch (epoch 0 → final), the placement heatmap per epoch, a live phone view with detections, and the live play log; every chart has a text or table alternative | `dashboard/app.py`, `dashboard/data.py`; `tests/test_dashboard.py`; screenshots in `training_evidence/images/dashboard_and_results/` | `streamlit run dashboard/app.py` → http://127.0.0.1:8501 |
 
 ## Engineering checks

@@ -16,7 +16,7 @@ external AI APIs. The risks that do exist, and how each one is handled:
 | Leaked secrets | No secrets are needed. The single optional key (`ROBOFLOW_API_KEY`, for an unused detector experiment) is read from the environment; `.env` is git-ignored and `.env.example` documents it | `.env.example`, `.gitignore` | — |
 | Vulnerable dependencies | Exact version pins; `pip-audit` runs in CI on every push and Dependabot opens update PRs weekly | `requirements*.txt`, `.github/workflows/ci.yml`, `.github/dependabot.yml` | CI |
 | Unsafe code patterns | `ruff` runs with the bandit (`S`) rule set; the only suppressed rules are documented in `pyproject.toml` (fixed subprocess commands for `adb`/`node`, `random` used for game seeds) | `pyproject.toml` | CI |
-| Local services reachable from the network | The phone video stream binds to `127.0.0.1` only; the dashboard is meant to run locally (`streamlit run`, default `localhost`) | `live/play.py` (`Streamer`) | — |
+| Local services reachable from the network | The phone video stream binds to `127.0.0.1` only. The dashboard also binds to `127.0.0.1` only (Streamlit's own default is every interface), runs headless and sends no usage statistics, set in the repository's Streamlit config, which `streamlit run` reads when started from the repository root | `live/play.py` (`Streamer`), `.streamlit/config.toml` | `tests/test_security.py` |
 
 ## Game terms of service
 

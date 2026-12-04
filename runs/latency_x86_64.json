@@ -1,0 +1,15 @@
+{
+ "checkpoint": "checkpoints/ppo/final.pt",
+ "measures": "model inference only (Policy.act, batch of 1, a card-playing decision); no capture, screen reading or taps",
+ "device": "cpu",
+ "threads": 1,
+ "decisions": 1000,
+ "ms_mean": 4.841,
+ "ms_p50": 4.685,
+ "ms_p95": 5.604,
+ "machine": "AMD64",
+ "processor": "AMD64 Family 25 Model 97 Stepping 2, AuthenticAMD",
+ "os": "Windows",
+ "python": "3.12.10",
+ "torch": "2.15.0+cpu"
+}

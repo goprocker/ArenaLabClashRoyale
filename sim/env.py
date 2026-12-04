@@ -20,6 +20,7 @@ import json
 import os
 import shutil
 import subprocess
+import tempfile
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any
@@ -28,8 +29,11 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
 SERVER = ROOT / "sim" / "server.ts"
-TSX = ROOT / "node_modules" / ".bin" / "tsx"
+# tsx's own entry point, run with `node` directly: node_modules/.bin/tsx is a shell script that
+# Windows cannot execute, while `node cli.mjs` works the same on every OS.
+TSX = ROOT / "node_modules" / "tsx" / "dist" / "cli.mjs"
 SIM_DIR = ROOT / "vendor" / "sim"
+STDERR_TAIL_BYTES = 4000  # how much of a dead worker's stderr is quoted in the error
 
 # Observation / action contract shared with sim/server.ts, live/obs_builder.py and agent/model.py.
 OBS_DIM = 399
@@ -68,6 +72,17 @@ def check_simulator_installed() -> None:
         raise SimulatorNotInstalledError(f"{SIM_DIR} not found. Fetch the simulator with: bash scripts/setup_sim.sh")
     if not TSX.exists():
         raise SimulatorNotInstalledError(f"{TSX} not found. Install the simulator runner with: npm ci")
+    if shutil.which("node") is None:
+        raise SimulatorNotInstalledError("node not found on PATH. Install Node.js 20+ (https://nodejs.org)")
+
+
+def simulator_installed() -> bool:
+    """True if the simulator, its runner and Node are all available (used to skip simulator tests)."""
+    try:
+        check_simulator_installed()
+    except SimulatorNotInstalledError:
+        return False
+    return True
 
 
 def _flatten(chunks: Iterable[Iterable[Any]]) -> list[Any]:
@@ -89,35 +104,51 @@ class _Worker:
     """One Node process running sim/server.ts; talks newline-delimited JSON over stdin/stdout."""
 
     def __init__(self) -> None:
-        node_bin = shutil.which("node")
+        node_bin = shutil.which("node") or "node"
         env = dict(os.environ)
-        if node_bin:
-            env["PATH"] = str(Path(node_bin).parent) + os.pathsep + env.get("PATH", "")
+        env["PATH"] = str(Path(node_bin).parent) + os.pathsep + env.get("PATH", "")
+        # stderr goes to an unnamed temporary file, not a pipe: nobody reads a pipe while the
+        # worker runs, so a chatty worker could fill it and block (deadlock). The file is only
+        # read if the worker dies, to explain why.
+        self.stderr = tempfile.TemporaryFile()  # noqa: SIM115 - closed in close()
         self.p = subprocess.Popen(
-            [str(TSX), str(SERVER)],
+            [node_bin, str(TSX), str(SERVER)],
             cwd=ROOT,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=self.stderr,
             text=True,
             bufsize=1,
             env=env,
         )
 
     def send(self, msg: dict[str, Any]) -> None:
+        """Write one JSON command to the worker."""
         self.p.stdin.write(json.dumps(msg) + "\n")
         self.p.stdin.flush()
 
+    def stderr_tail(self) -> str:
+        """The last few KB the worker wrote to stderr (for error messages)."""
+        try:
+            self.stderr.seek(0, os.SEEK_END)
+            self.stderr.seek(max(0, self.stderr.tell() - STDERR_TAIL_BYTES))
+            return self.stderr.read().decode(errors="replace")
+        except (OSError, ValueError):
+            return ""
+
     def recv(self) -> dict[str, Any]:
+        """Read one JSON reply; raise RuntimeError if the worker died or reported an error."""
         line = self.p.stdout.readline()
         if not line:
-            raise RuntimeError("sim server died:\n" + self.p.stderr.read())
+            self.p.poll()
+            raise RuntimeError(f"sim server died (exit code {self.p.returncode}):\n{self.stderr_tail()}")
         r = json.loads(line)
         if not r.get("ok"):
             raise RuntimeError("sim server error: " + str(r.get("error")))
         return r
 
     def close(self) -> None:
+        """Ask the worker to exit, force-kill it if it does not, and release its stderr file."""
         # The process may already have exited; closing is best effort, then we force-kill.
         with contextlib.suppress(OSError, ValueError):
             self.send({"cmd": "close"})
@@ -125,6 +156,11 @@ class _Worker:
             self.p.wait(timeout=WORKER_CLOSE_TIMEOUT_S)
         except subprocess.TimeoutExpired:
             self.p.kill()
+            self.p.wait(timeout=WORKER_CLOSE_TIMEOUT_S)
+        for stream in (self.p.stdin, self.p.stdout):
+            with contextlib.suppress(OSError):
+                stream.close()
+        self.stderr.close()
 
 
 def _f32(s: str, n: int) -> np.ndarray:
