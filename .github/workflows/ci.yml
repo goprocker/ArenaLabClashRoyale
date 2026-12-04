@@ -55,7 +55,7 @@ jobs:
       - name: Tests with coverage
         run: python -m pytest --cov --cov-report=term --cov-report=xml --cov-fail-under=80
       - name: Upload coverage report
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: coverage
           path: coverage.xml
