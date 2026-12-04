@@ -100,6 +100,7 @@ def tile_heatmap(hm: pd.DataFrame, value: str, title: str, fmt: str) -> alt.Char
 
 # --------------------------------------------------------------------------- held-out results
 def render_final_results() -> None:
+    """Render the held-out 1,000-game evaluation metrics and inference latency."""
     st.header("Final evaluation: 1,000 held-out games per opponent")
     res = data.final_results()
     if res.empty:
@@ -146,18 +147,8 @@ def render_final_results() -> None:
 
 
 # --------------------------------------------------------------------------- training curve
-def render_training(df: pd.DataFrame) -> None:
-    st.header("Training: random init to final checkpoint")
-    if df.empty:
-        st.info("No training metrics yet: run `python -m agent.train_bc`.")
-        return
-    s = data.training_summary(df)
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Random init win rate", f"{s['start_win']:.0%}")
-    c2.metric("Latest epoch win rate", f"{s['latest_win']:.1%}", f"{(s['latest_win'] - s['start_win']) * 100:+.1f} pts")
-    c3.metric("Best epoch", f"{s['best_win']:.1%}", f"epoch {s['best_step']} ({s['best_phase']})", delta_color="off")
-    c4.metric("Epochs logged", f"{s['epochs']}")
-
+def _render_training_chart(df: pd.DataFrame, s: dict[str, object]) -> None:
+    """Render the Altair win-rate-by-epoch chart with an accessible text summary."""
     st.subheader("Win rate vs the scripted bot, by epoch (200 games each)")
     phases = list(data.PHASE_COLORS)
     base = alt.Chart(df).encode(
@@ -198,6 +189,21 @@ def render_training(df: pd.DataFrame) -> None:
         f"{s['latest_win']:.1%} at the last epoch. Circles = imitation, squares = PPO vs bot, "
         "triangles = PPO self-play. The dashed line is the teacher being imitated."
     )
+
+
+def render_training(df: pd.DataFrame) -> None:
+    """Render training KPIs, win-rate curve, and per-epoch data table."""
+    st.header("Training: random init to final checkpoint")
+    if df.empty:
+        st.info("No training metrics yet: run `python -m agent.train_bc`.")
+        return
+    s = data.training_summary(df)
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Random init win rate", f"{s['start_win']:.0%}")
+    c2.metric("Latest epoch win rate", f"{s['latest_win']:.1%}", f"{(s['latest_win'] - s['start_win']) * 100:+.1f} pts")
+    c3.metric("Best epoch", f"{s['best_win']:.1%}", f"epoch {s['best_step']} ({s['best_phase']})", delta_color="off")
+    c4.metric("Epochs logged", f"{s['epochs']}")
+    _render_training_chart(df, s)
     cols = [
         "step",
         "phase_label",
@@ -216,6 +222,7 @@ def render_training(df: pd.DataFrame) -> None:
 
 
 def render_heatmap(df: pd.DataFrame) -> None:
+    """Render the evaluation card-placement heatmap and top-tile table."""
     st.subheader("Where the agent deploys cards (evaluation games)")
     if df.empty or "heatmap" not in df:
         st.info("No placement data yet.")
@@ -264,6 +271,7 @@ def _start_match() -> None:
 
 @st.fragment(run_every=LIVE_REFRESH_S)
 def render_live_view() -> None:
+    """Render live phone status, controls, placement map, and decision log."""
     st.header("Live phone view")
     names = card_names()
     b1, b2, b3 = st.columns([1, 1, 4])

@@ -207,8 +207,8 @@ def publish(view: np.ndarray, state: dict) -> None:
     os.replace(tmp, LIVE_STATE)
 
 
-def main() -> None:  # pragma: no cover - needs a phone streaming frames over scrcpy/adb
-    """CLI entry point: run the capture -> perceive -> policy -> tap loop until stopped."""
+def _build_arg_parser() -> argparse.ArgumentParser:
+    """Build CLI argument parser for live play."""
     ap = argparse.ArgumentParser()
     ap.add_argument("--ckpt", required=True)
     ap.add_argument(
@@ -235,12 +235,140 @@ def main() -> None:  # pragma: no cover - needs a phone streaming frames over sc
         help="hand-written guard, not learned: keep this much elixir after a play unless it is an emergency "
         "(enemy within reach of my towers, 4+ enemies on my side, or elixir nearly full). 0 = off",
     )
-    a = ap.parse_args()
+    return ap
 
+
+def _infer_action(
+    policy: torch.nn.Module, p: dict
+) -> tuple[int, np.ndarray, float, torch.Tensor | None, torch.Tensor | None]:
+    """Run policy inference on perceived state, aliasing unseen cards to trained ones."""
+    mask = build_mask(build_obs(p))
+    seen = {c for c in p["hand"] if c}
+    alias = {k: v for k, v in HAND_ALIAS.items() if v not in seen}
+    obs = build_obs(
+        dict(
+            p,
+            hand=[alias.get(c, c) for c in p["hand"]],
+            next_card=alias.get(p["next_card"], p["next_card"]),
+        )
+    )
+    obs_t, mask_t = torch.from_numpy(obs)[None], torch.from_numpy(mask)[None]
+    a_t, q, c = policy.act(obs_t, mask_t, **EVAL_TEMPS)
+    return int(a_t[0]), q[0].numpy(), float(c[0]), obs_t, mask_t
+
+
+def _commit_action(
+    action: int,
+    p: dict,
+    a: argparse.Namespace,
+    paused: bool,
+    last_action_t: float,
+    cap: object,
+    cal: Calibration,
+    cal0: Calibration,
+    tapper: Tapper | None,
+) -> tuple[bool, str | None, str | None, int, float]:
+    """Evaluate reserve/interval guards and tap card+tile if not dry-run."""
+    on_my_half = [u["y"] for u in p["units"] if u["side"] == "enemy" and u["y"] > MY_HALF_ROW]
+    n_enemy_my_half, deepest_enemy = len(on_my_half), max(on_my_half, default=0.0)
+    if action <= 0:
+        return False, None, None, n_enemy_my_half, deepest_enemy
+
+    slot, t = (action - 1) // TILES, (action - 1) % TILES
+    card = p["hand"][slot]
+    emergency = (
+        deepest_enemy >= EMERGENCY_ROW or n_enemy_my_half >= EMERGENCY_ENEMIES or p["elixir"] >= EMERGENCY_ELIXIR
+    )
+    skip_reason = None
+    tapped = False
+    if a.reserve > 0 and not emergency and p["elixir"] - CARD_META[card]["cost"] < a.reserve:
+        skip_reason = f"keeping {a.reserve:g} elixir in reserve"
+    elif time.time() - last_action_t < a.min_interval:
+        skip_reason = "min-interval"
+    elif paused:
+        skip_reason = "paused"
+    elif not a.dry_run and tapper is not None:
+        fresh = cap.grab()
+        active_cal = (
+            cal
+            if tuple(cal.size) == (fresh.shape[1], fresh.shape[0])
+            else cal0.scaled_to(fresh.shape[1], fresh.shape[0])
+        )
+        el = read_elixir(fresh, active_cal)
+        if el + 0.05 < CARD_META[card]["cost"]:
+            skip_reason = f"elixir {el:.1f} < {CARD_META[card]['cost']}"
+        else:
+            sx, sy = cal0.to_device(*cal0.hand[slot])
+            tx, ty = cal0.to_device(*cal0.tile_center_px(t % COLS, t // COLS))
+            tapper.tap(sx, sy)
+            time.sleep(a.tap_gap)
+            tapper.tap(tx, ty)
+            tapped = True
+    return tapped, skip_reason, card, n_enemy_my_half, deepest_enemy
+
+
+def _build_log_row(
+    p: dict,
+    action: int,
+    card: str | None,
+    probs: np.ndarray,
+    conf: float,
+    tapped: bool,
+    dry_run: bool,
+    skip_reason: str | None,
+    n_enemy_my_half: int,
+    deepest_enemy: float,
+    in_battle: bool,
+    scr: dict[str, bool],
+    timings: tuple[float, float, float, float, float],
+) -> dict:
+    """Build one JSONL decision record."""
+    t0, t_cap, t_per, t_model, t_end = timings
+    lat = (t_end - t0) * 1000
+    screen_name = (
+        "battle"
+        if in_battle
+        else "dialog"
+        if scr["dialog"]
+        else "arena, no cards"
+        if scr["arena"]
+        else "not in a battle"
+    )
+    return {
+        "ts": time.time(),
+        "battle_t": round(p["time"], 2),
+        "action": action,
+        "card": card,
+        "tile": [((action - 1) % TILES) % COLS, ((action - 1) % TILES) // COLS] if action else None,
+        "p_play": float(1 - probs[0]),
+        "tile_conf": conf,
+        "elixir": p["elixir"],
+        "hand": p["hand"],
+        "units": len(p["units"]),
+        "tapped": tapped,
+        "dry_run": dry_run,
+        "skip": skip_reason,
+        "enemy_my_half": n_enemy_my_half,
+        "enemy_deepest_row": round(deepest_enemy, 1),
+        "in_battle": in_battle,
+        "screen": screen_name,
+        "latency_ms": {
+            "capture": (t_cap - t0) * 1000,
+            "perceive": (t_per - t_cap) * 1000,
+            "model": (t_model - t_per) * 1000,
+            "act": (t_end - t_model) * 1000,
+            "total": lat,
+        },
+    }
+
+
+def main() -> None:  # pragma: no cover - needs a phone streaming frames over scrcpy/adb
+    """CLI entry point: run the capture -> perceive -> policy -> tap loop until stopped."""
+    a = _build_arg_parser().parse_args()
     print(
         "REMINDER: Training Camp / Friendly Battles only, on a secondary account. Automation can break Supercell's ToS."
     )
-    dev = torch.device("cpu")  # batch of 1: CPU is lower latency than MPS round-trips
+    dev = torch.device("cpu")
     policy, meta = load_policy(ROOT / a.ckpt, dev)
     serial = pick_serial(a.serial)
     cap = open_capture(serial, a.capture)
@@ -253,12 +381,11 @@ def main() -> None:  # pragma: no cover - needs a phone streaming frames over sc
     LIVE_LOG.parent.mkdir(exist_ok=True)
     paused, last_action_t, fps, last = False, 0.0, 0.0, time.time()
     last_frame_t, last_pub, last_dismiss = 0.0, 0.0, 0.0
-    last_unl, n_unl = 0.0, 0
-    last_on_battle_screen = 0.0
+    last_unl, n_unl, last_on_battle_screen = 0.0, 0, 0.0
     LIVE_PID.write_text(str(os.getpid()))
     streamer = Streamer()
     last_stream, last_map = 0.0, 0.0
-    map_probs, map_card, map_slot = None, None, None  # the placement map persists between decisions
+    map_probs, map_card, map_slot = None, None, None
     streamer.push("map", render_map())
     try:
         lcfg = json.loads((ROOT / "config" / "launcher.json").read_text())
@@ -277,7 +404,6 @@ def main() -> None:  # pragma: no cover - needs a phone streaming frames over sc
                     LIVE_STOP.unlink(missing_ok=True)
                     break
                 if cap.name == "scrcpy":
-                    # one decision per new video frame (static screens send none: re-check at 10 Hz)
                     t_wait = time.time()
                     while cap.frame_time == last_frame_t and time.time() - t_wait < 0.1:
                         time.sleep(0.003)
@@ -288,13 +414,9 @@ def main() -> None:  # pragma: no cover - needs a phone streaming frames over sc
                 p = per(img)
                 cal = p["cal"]
                 t_per = time.perf_counter()
-                action, probs, conf, card = 0, np.array([1.0, 0, 0, 0, 0]), 0.0, None
+                action, probs, conf = 0, np.array([1.0, 0, 0, 0, 0]), 0.0
                 scr = screen_state(img, cal, dialog_roi)
-                # With a card selected the game tints the river red (no-deploy zone), so the river check
-                # alone can fail mid-battle: an elixir bar plus a recognised hand card is also a battle.
                 in_battle = scr["hud"] and (scr["arena"] or any(c is not None for c in p["hand"]))
-                # The agent stays up between matches, so restart the battle clock (and tower / deck
-                # memory) whenever a battle screen appears after 8+ seconds of menus.
                 if scr["arena"] or scr["dialog"] or in_battle:
                     if time.time() - last_on_battle_screen > NEW_MATCH_GAP_S:
                         per.reset_clock()
@@ -307,7 +429,7 @@ def main() -> None:  # pragma: no cover - needs a phone streaming frames over sc
                     and dialog_tap
                     and time.time() - last_dismiss > DISMISS_INTERVAL_S
                 ):
-                    tapper.tap(*dialog_tap)  # tutorial speech bubble: tapping it only advances the tutorial text
+                    tapper.tap(*dialog_tap)
                     last_dismiss = time.time()
                 if in_battle and time.time() - last_unl > UNLABELED_INTERVAL_S and n_unl < MAX_UNLABELED:
                     for k_slot, c_name in enumerate(p["hand"]):
@@ -316,100 +438,32 @@ def main() -> None:  # pragma: no cover - needs a phone streaming frames over sc
                             cv2.imwrite(str(UNLABELED / f"{int(time.time())}_{k_slot}.png"), cal.hand_crop(img, k_slot))
                             n_unl += 1
                     last_unl = time.time()
-                # never act outside a battle (menus, result screen, dialogs); unknown slots are masked out
-                ready = in_battle and any(c is not None for c in p["hand"])
                 obs_t = mask_t = None
-                if ready:
-                    mask = build_mask(build_obs(p))  # what is legal and affordable comes from the real cards
-                    # A card the policy never held in training has an untrained embedding. Show it the
-                    # closest card it did train with instead (same slot, same legal moves).
-                    seen = {c for c in p["hand"] if c}
-                    alias = {k: v for k, v in HAND_ALIAS.items() if v not in seen}
-                    obs = build_obs(
-                        dict(
-                            p,
-                            hand=[alias.get(c, c) for c in p["hand"]],
-                            next_card=alias.get(p["next_card"], p["next_card"]),
-                        )
-                    )
-                    obs_t, mask_t = torch.from_numpy(obs)[None], torch.from_numpy(mask)[None]
-                    a_t, q, c = policy.act(obs_t, mask_t, **EVAL_TEMPS)
-                    action, probs, conf = int(a_t[0]), q[0].numpy(), float(c[0])
+                if in_battle and any(c is not None for c in p["hand"]):
+                    action, probs, conf, obs_t, mask_t = _infer_action(policy, p)
                 t_model = time.perf_counter()
-                tapped = False
-                skip_reason = None
-                on_my_half = [u["y"] for u in p["units"] if u["side"] == "enemy" and u["y"] > MY_HALF_ROW]
-                n_enemy_my_half, deepest_enemy = len(on_my_half), max(on_my_half, default=0.0)
-                if action > 0:
-                    slot, t = (action - 1) // TILES, (action - 1) % TILES
-                    card = p["hand"][slot]
-                    # The policy answers every enemy on its side the moment it can afford a card, which
-                    # leaves it with no elixir when a real push arrives. Optional guard: keep a reserve.
-                    emergency = (
-                        deepest_enemy >= EMERGENCY_ROW
-                        or n_enemy_my_half >= EMERGENCY_ENEMIES
-                        or p["elixir"] >= EMERGENCY_ELIXIR
-                    )
-                    if a.reserve > 0 and not emergency and p["elixir"] - CARD_META[card]["cost"] < a.reserve:
-                        skip_reason = f"keeping {a.reserve:g} elixir in reserve"
-                    elif time.time() - last_action_t < a.min_interval:
-                        skip_reason = "min-interval"
-                    elif paused:
-                        skip_reason = "paused"
-                    elif not a.dry_run:
-                        # re-check elixir on a fresh frame right before committing
-                        fresh = cap.grab()
-                        el = read_elixir(
-                            fresh,
-                            cal
-                            if tuple(cal.size) == (fresh.shape[1], fresh.shape[0])
-                            else cal0.scaled_to(fresh.shape[1], fresh.shape[0]),
-                        )
-                        if el + 0.05 < CARD_META[card]["cost"]:
-                            skip_reason = f"elixir {el:.1f} < {CARD_META[card]['cost']}"
-                        else:
-                            sx, sy = cal0.to_device(*cal0.hand[slot])
-                            tx, ty = cal0.to_device(*cal0.tile_center_px(t % COLS, t // COLS))
-                            tapper.tap(sx, sy)
-                            time.sleep(a.tap_gap)
-                            tapper.tap(tx, ty)
-                            tapped = True
-                    if skip_reason is None:
-                        last_action_t = time.time()
+                tapped, skip_reason, card, n_enemy_my_half, deepest_enemy = _commit_action(
+                    action, p, a, paused, last_action_t, cap, cal, cal0, tapper
+                )
+                if action > 0 and skip_reason is None:
+                    last_action_t = time.time()
                 t_end = time.perf_counter()
                 lat = (t_end - t0) * 1000
-                row = {
-                    "ts": time.time(),
-                    "battle_t": round(p["time"], 2),
-                    "action": action,
-                    "card": card,
-                    "tile": [((action - 1) % TILES) % COLS, ((action - 1) % TILES) // COLS] if action else None,
-                    "p_play": float(1 - probs[0]),
-                    "tile_conf": conf,
-                    "elixir": p["elixir"],
-                    "hand": p["hand"],
-                    "units": len(p["units"]),
-                    "tapped": tapped,
-                    "dry_run": a.dry_run,
-                    "skip": skip_reason,
-                    "enemy_my_half": n_enemy_my_half,
-                    "enemy_deepest_row": round(deepest_enemy, 1),
-                    "in_battle": in_battle,
-                    "screen": "battle"
-                    if in_battle
-                    else "dialog"
-                    if scr["dialog"]
-                    else "arena, no cards"
-                    if scr["arena"]
-                    else "not in a battle",
-                    "latency_ms": {
-                        "capture": (t_cap - t0) * 1000,
-                        "perceive": (t_per - t_cap) * 1000,
-                        "model": (t_model - t_per) * 1000,
-                        "act": (t_end - t_model) * 1000,
-                        "total": lat,
-                    },
-                }
+                row = _build_log_row(
+                    p,
+                    action,
+                    card,
+                    probs,
+                    conf,
+                    tapped,
+                    a.dry_run,
+                    skip_reason,
+                    n_enemy_my_half,
+                    deepest_enemy,
+                    in_battle,
+                    scr,
+                    (t0, t_cap, t_per, t_model, t_end),
+                )
                 log.write(json.dumps(row) + "\n")
                 log.flush()
                 if action > 0 and skip_reason is None:
@@ -428,18 +482,17 @@ def main() -> None:  # pragma: no cover - needs a phone streaming frames over sc
                     cv2.putText(
                         view, "PAUSED (p)", (10, view.shape[0] // 2), cv2.FONT_HERSHEY_SIMPLEX, 1.4, (0, 0, 255), 3
                     )
-                if now - last_stream >= 1 / STREAM_FPS:  # smooth phone video for the dashboard
+                if now - last_stream >= 1 / STREAM_FPS:
                     last_stream = now
                     sc = min(1.0, VIEW_MAX_H / view.shape[0])
                     streamer.push("phone", cv2.resize(view, None, fx=sc, fy=sc))
-                if now - last_map >= 1 / MAP_FPS:  # placement map
+                if now - last_map >= 1 / MAP_FPS:
                     last_map = now
-                    # tile distribution of the chosen card, or of the model's favourite legal card while it waits
-                    show_slot = None
-                    if action > 0:
-                        show_slot = (action - 1) // TILES
-                    elif obs_t is not None and float(probs[1:].max()) > 0:
-                        show_slot = int(probs[1:].argmax())
+                    show_slot = (
+                        (action - 1) // TILES
+                        if action > 0
+                        else (int(probs[1:].argmax()) if obs_t is not None and float(probs[1:].max()) > 0 else None)
+                    )
                     if show_slot is not None:
                         with torch.no_grad():
                             _, _, ctx = policy(obs_t, mask_t)
@@ -447,7 +500,7 @@ def main() -> None:  # pragma: no cover - needs a phone streaming frames over sc
                             map_probs = torch.softmax(tl.float() / EVAL_TEMPS["tile_temp"], 1)[0].numpy()
                         map_card, map_slot = p["hand"][show_slot], show_slot
                     elif time.time() - last_on_battle_screen > 5:
-                        map_probs, map_card, map_slot = None, None, None  # match over: clear the map
+                        map_probs, map_card, map_slot = None, None, None
                     chosen = (((action - 1) % TILES) % COLS, ((action - 1) % TILES) // COLS) if action > 0 else None
                     enemies = [(u["x"], u["y"]) for u in p["units"] if u["side"] == "enemy"]
                     streamer.push("map", render_map(map_probs, chosen, enemies), quality=90)

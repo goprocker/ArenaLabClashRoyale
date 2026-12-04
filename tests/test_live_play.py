@@ -59,6 +59,39 @@ def test_publish_writes_frame_and_state_atomically(tmp_path, monkeypatch):
     assert not list(tmp_path.glob("*.tmp.*"))  # temporary files were renamed into place
 
 
+def test_build_arg_parser_and_log_row():
+    args = play._build_arg_parser().parse_args(["--ckpt", "checkpoints/bc/final.pt", "--dry-run"])
+    assert args.dry_run and args.ckpt == "checkpoints/bc/final.pt"
+    row = play._build_log_row(
+        {"time": 12.345, "elixir": 6.0, "hand": ["knight", "archers", "giant", "arrows"], "units": []},
+        action=1 + 0 * play.TILES + 20 * play.COLS + 4,
+        card="knight",
+        probs=np.array([0.2, 0.8, 0.0, 0.0, 0.0]),
+        conf=0.75,
+        tapped=False,
+        dry_run=True,
+        skip_reason=None,
+        n_enemy_my_half=1,
+        deepest_enemy=22.0,
+        in_battle=True,
+        scr={"hud": True, "arena": True, "dialog": False},
+        timings=(0.0, 0.005, 0.01, 0.015, 0.02),
+    )
+    assert row["tile"] == [4, 20] and row["screen"] == "battle" and row["p_play"] == pytest.approx(0.8)
+
+
+def test_commit_action_guards():
+    args = play._build_arg_parser().parse_args(
+        ["--ckpt", "x.pt", "--dry-run", "--reserve", "4.0", "--min-interval", "0.5"]
+    )
+    p = {"elixir": 5.0, "hand": ["knight", "archers", "giant", "arrows"], "units": []}
+    action = 1 + 0 * play.TILES + 20 * play.COLS + 4
+    tapped, skip, card, _, _ = play._commit_action(action, p, args, False, 0.0, None, CAL, CAL, None)
+    assert not tapped and card == "knight" and "reserve" in skip
+    tapped2, skip2, _, _, _ = play._commit_action(0, p, args, False, 0.0, None, CAL, CAL, None)
+    assert not tapped2 and skip2 is None
+
+
 @pytest.mark.parametrize(("phone_card", "trained_card"), sorted(play.HAND_ALIAS.items()))
 def test_hand_aliases_map_to_cards_the_policy_knows(phone_card, trained_card):
     assert trained_card in CARD_IDS

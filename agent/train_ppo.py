@@ -109,6 +109,107 @@ def parse_args() -> argparse.Namespace:
     return ap.parse_args()
 
 
+def _reset_env(env: CREnv, count: int, base_seed: int) -> tuple[np.ndarray, np.ndarray]:
+    """Reset ``count`` environments with deterministic sequential seeds."""
+    return env.reset(seeds=[base_seed + i for i in range(count)])
+
+
+def _collect_rollout(
+    policy: torch.nn.Module,
+    opponent: torch.nn.Module,
+    groups: list[tuple[str, CREnv]],
+    state: dict[str, tuple[np.ndarray, np.ndarray]],
+    horizon: int,
+    temps: dict[str, float],
+    dev: torch.device,
+) -> tuple[dict[str, torch.Tensor], dict[str, tuple[np.ndarray, np.ndarray]], dict[str, list[dict]], np.ndarray]:
+    """Collect a ``horizon``-step rollout across bot and optional self-play groups."""
+    buf: dict[str, list[np.ndarray]] = {k: [] for k in ("obs", "mask", "act", "logp", "val", "rew", "done")}
+    train_results: dict[str, list[dict]] = {"bot": [], "selfplay": []}
+    for _ in range(horizon):
+        step: dict[str, list[np.ndarray]] = {k: [] for k in buf}
+        for name, env in groups:
+            o, m = state[name]
+            ot, mt = torch.from_numpy(o).to(dev), torch.from_numpy(m).to(dev)
+            with torch.no_grad():
+                act, _, _ = policy.act(ot, mt, **temps)
+                logp, _, val, _, _, _ = policy.evaluate(ot, mt, act, **temps)
+            ea = None
+            if name == "selfplay":
+                with torch.no_grad():
+                    ea_t, _, _ = opponent.act(
+                        torch.from_numpy(env.enemy_obs).to(dev),
+                        torch.from_numpy(env.enemy_mask).to(dev),
+                        **temps,
+                    )
+                ea = ea_t.cpu().numpy()
+            o2, m2, r, d, infos = env.step(act.cpu().numpy(), ea)
+            train_results[name] += [x for x in infos if x]
+            step["obs"].append(o)
+            step["mask"].append(m)
+            step["act"].append(act.cpu().numpy())
+            step["logp"].append(logp.cpu().numpy())
+            step["val"].append(val.cpu().numpy())
+            step["rew"].append(r)
+            step["done"].append(d)
+            state[name] = (o2, m2)
+        for k in buf:
+            buf[k].append(np.concatenate(step[k]))
+    last_vals = []
+    for name, _ in groups:
+        o, m = state[name]
+        with torch.no_grad():
+            _, v, _ = policy(torch.from_numpy(o).to(dev), torch.from_numpy(m).to(dev))
+        last_vals.append(v.cpu().numpy())
+    stacked = {k: np.stack(v) if k in ("rew", "val", "done") else np.concatenate(v) for k, v in buf.items()}
+    return stacked, state, train_results, np.concatenate(last_vals)
+
+
+def _ppo_update(
+    policy: torch.nn.Module,
+    ref: torch.nn.Module,
+    opt: torch.optim.Optimizer,
+    batch: dict[str, torch.Tensor],
+    a: argparse.Namespace,
+    temps: dict[str, float],
+    value_only: bool,
+    ep_stats: dict[str, list[float]],
+) -> None:
+    """Run ``a.ppo_epochs`` of clipped PPO + KL-to-BC minibatch updates."""
+    n = len(batch["act"])
+    dev = batch["act"].device
+    for _ in range(a.ppo_epochs):
+        perm = torch.randperm(n, device=dev)
+        for s in range(0, n, a.minibatch):
+            idx = perm[s : s + a.minibatch]
+            logp, ent, v, lq, lt, _play = policy.evaluate(
+                batch["obs"][idx], batch["mask"][idx], batch["act"][idx], **temps
+            )
+            vf = 0.5 * ((v - batch["ret"][idx]) ** 2).mean()
+            if value_only:
+                loss = a.vf_coef * vf
+                pg = kl = torch.zeros((), device=dev)
+                clipfrac = 0.0
+            else:
+                pg, clipfrac = clipped_policy_loss(logp, batch["logp"][idx], batch["adv"][idx], a.clip)
+                with torch.no_grad():
+                    _, _, _, lq_ref, lt_ref, _ = ref.evaluate(
+                        batch["obs"][idx], batch["mask"][idx], batch["act"][idx], **temps
+                    )
+                kl = kl_to_reference(lq, lq_ref, lt, lt_ref)
+                loss = pg + a.vf_coef * vf - a.ent_coef * ent.mean() + a.kl_coef * kl
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(policy.parameters(), GRAD_CLIP_NORM)
+            opt.step()
+            ep_stats["pg"].append(float(pg.detach()))
+            ep_stats["vf"].append(vf.item())
+            ep_stats["ent"].append(ent.mean().item())
+            ep_stats["kl_bc"].append(float(kl.detach()))
+            ep_stats["clipfrac"].append(clipfrac)
+            ep_stats["loss"].append(loss.item())
+
+
 def main() -> None:
     """BC-initialized PPO: bot epochs, then 50/50 bot and self-play epochs."""
     a = parse_args()
@@ -118,7 +219,7 @@ def main() -> None:
     dev = torch.device(a.device) if a.device else device()
     policy, _ = load_policy(ROOT / a.bc, dev)
     policy.train()
-    ref, _ = load_policy(ROOT / a.bc, dev)  # frozen BC anchor
+    ref, _ = load_policy(ROOT / a.bc, dev)
     for p in ref.parameters():
         p.requires_grad_(False)
     opponent = copy.deepcopy(ref).eval()
@@ -129,12 +230,7 @@ def main() -> None:
     n_sp = a.envs // 2
     env_bot = CREnv(a.envs, a.workers, enemy_deck=a.enemy_deck, enemy="bot")
     env_sp = None
-    seed_base = SEED_BASE
-
-    def start(env, n, base):
-        return env.reset(seeds=[base + i for i in range(n)])
-
-    obs_b, mask_b = start(env_bot, a.envs, seed_base)
+    obs_b, mask_b = _reset_env(env_bot, a.envs, SEED_BASE)
     obs_s = mask_s = None
 
     ev = evaluate(policy, a.eval_games, workers=a.workers)
@@ -144,113 +240,36 @@ def main() -> None:
     for epoch in range(1, total_epochs + 1):
         selfplay = epoch > a.bot_epochs
         if selfplay and env_sp is None:
-            # switch to 50/50: shrink the bot group, add a self-play group
             env_bot.close()
             env_bot = CREnv(a.envs - n_sp, a.workers // 2, enemy_deck=a.enemy_deck, enemy="bot")
             env_sp = CREnv(n_sp, a.workers // 2, enemy_deck="default", enemy="policy")
-            obs_b, mask_b = start(env_bot, a.envs - n_sp, seed_base + 1_000_000 * epoch)
-            obs_s, mask_s = start(env_sp, n_sp, seed_base + 1_000_000 * epoch + 500_000)
+            obs_b, mask_b = _reset_env(env_bot, a.envs - n_sp, SEED_BASE + 1_000_000 * epoch)
+            obs_s, mask_s = _reset_env(env_sp, n_sp, SEED_BASE + 1_000_000 * epoch + 500_000)
         t0 = time.time()
-        ep_stats = {k: [] for k in ("pg", "vf", "ent", "kl_bc", "clipfrac", "loss")}
-        train_results = {"bot": [], "selfplay": []}
+        ep_stats: dict[str, list[float]] = {k: [] for k in ("pg", "vf", "ent", "kl_bc", "clipfrac", "loss")}
+        train_results: dict[str, list[dict]] = {"bot": [], "selfplay": []}
         for _ in range(a.iters_per_epoch):
             it_global += 1
             if selfplay:
                 opp_path = random.choice([*pool[-OPPONENT_POOL_RECENT:], pool[0]])
                 opponent.load_state_dict(load_checkpoint(opp_path)["model"])
             groups = [("bot", env_bot)] + ([("selfplay", env_sp)] if selfplay else [])
-            buf = {k: [] for k in ("obs", "mask", "act", "logp", "val", "rew", "done")}
             state = {"bot": (obs_b, mask_b), "selfplay": (obs_s, mask_s)}
-            for _ in range(a.horizon):
-                step_obs, step_mask, step_act, step_logp, step_val, step_rew, step_done = [], [], [], [], [], [], []
-                for name, env in groups:
-                    o, m = state[name]
-                    ot, mt = torch.from_numpy(o).to(dev), torch.from_numpy(m).to(dev)
-                    with torch.no_grad():
-                        act, _, _ = policy.act(ot, mt, **temps)
-                        logp, _, val, _, _, _ = policy.evaluate(ot, mt, act, **temps)
-                    ea = None
-                    if name == "selfplay":
-                        with torch.no_grad():
-                            ea, _, _ = opponent.act(
-                                torch.from_numpy(env.enemy_obs).to(dev),
-                                torch.from_numpy(env.enemy_mask).to(dev),
-                                **temps,
-                            )
-                        ea = ea.cpu().numpy()
-                    o2, m2, r, d, infos = env.step(act.cpu().numpy(), ea)
-                    train_results[name] += [x for x in infos if x]
-                    step_obs.append(o)
-                    step_mask.append(m)
-                    step_act.append(act.cpu().numpy())
-                    step_logp.append(logp.cpu().numpy())
-                    step_val.append(val.cpu().numpy())
-                    step_rew.append(r)
-                    step_done.append(d)
-                    state[name] = (o2, m2)
-                buf["obs"].append(np.concatenate(step_obs))
-                buf["mask"].append(np.concatenate(step_mask))
-                buf["act"].append(np.concatenate(step_act))
-                buf["logp"].append(np.concatenate(step_logp))
-                buf["val"].append(np.concatenate(step_val))
-                buf["rew"].append(np.concatenate(step_rew))
-                buf["done"].append(np.concatenate(step_done))
+            raw, state, it_res, last_val = _collect_rollout(policy, opponent, groups, state, a.horizon, temps, dev)
+            for k in train_results:
+                train_results[k].extend(it_res[k])
             obs_b, mask_b = state["bot"]
             obs_s, mask_s = state["selfplay"]
-            # bootstrap value
-            last_vals = []
-            for name, _ in groups:
-                o, m = state[name]
-                with torch.no_grad():
-                    _, v, _ = policy(torch.from_numpy(o).to(dev), torch.from_numpy(m).to(dev))
-                last_vals.append(v.cpu().numpy())
-            last_val = np.concatenate(last_vals)
-            adv, ret = compute_gae(
-                np.stack(buf["rew"]),
-                np.stack(buf["val"]),
-                np.stack(buf["done"]).astype(np.float32),
-                last_val,
-                a.gamma,
-                a.lam,
-            )
-            D = {
-                "obs": torch.from_numpy(np.concatenate(buf["obs"])).to(dev),
-                "mask": torch.from_numpy(np.concatenate(buf["mask"])).to(dev),
-                "act": torch.from_numpy(np.concatenate(buf["act"])).to(dev),
-                "logp": torch.from_numpy(np.concatenate(buf["logp"])).to(dev),
+            adv, ret = compute_gae(raw["rew"], raw["val"], raw["done"].astype(np.float32), last_val, a.gamma, a.lam)
+            batch = {
+                "obs": torch.from_numpy(raw["obs"]).to(dev),
+                "mask": torch.from_numpy(raw["mask"]).to(dev),
+                "act": torch.from_numpy(raw["act"]).to(dev),
+                "logp": torch.from_numpy(raw["logp"]).to(dev),
                 "adv": torch.from_numpy(adv.reshape(-1)).to(dev),
                 "ret": torch.from_numpy(ret.reshape(-1)).to(dev),
             }
-            N = len(D["act"])
-            value_only = it_global <= a.value_warmup_iters
-            for _ in range(a.ppo_epochs):
-                perm = torch.randperm(N, device=dev)
-                for s in range(0, N, a.minibatch):
-                    idx = perm[s : s + a.minibatch]
-                    logp, ent, v, lq, lt, _play = policy.evaluate(D["obs"][idx], D["mask"][idx], D["act"][idx], **temps)
-                    vf = 0.5 * ((v - D["ret"][idx]) ** 2).mean()
-                    if value_only:
-                        loss = a.vf_coef * vf
-                        pg = kl = torch.zeros((), device=dev)
-                        clipfrac = 0.0
-                    else:
-                        pg, clipfrac = clipped_policy_loss(logp, D["logp"][idx], D["adv"][idx], a.clip)
-                        with torch.no_grad():
-                            _, _, _, lq_ref, lt_ref, _ = ref.evaluate(
-                                D["obs"][idx], D["mask"][idx], D["act"][idx], **temps
-                            )
-                        kl = kl_to_reference(lq, lq_ref, lt, lt_ref)
-                        loss = pg + a.vf_coef * vf - a.ent_coef * ent.mean() + a.kl_coef * kl
-                    opt.zero_grad(set_to_none=True)
-                    loss.backward()
-                    torch.nn.utils.clip_grad_norm_(policy.parameters(), GRAD_CLIP_NORM)
-                    opt.step()
-                    ep_stats["pg"].append(float(pg.detach()))
-                    ep_stats["vf"].append(vf.item())
-                    ep_stats["ent"].append(ent.mean().item())
-                    ep_stats["kl_bc"].append(float(kl.detach()))
-                    ep_stats["clipfrac"].append(clipfrac)
-                    ep_stats["loss"].append(loss.item())
+            _ppo_update(policy, ref, opt, batch, a, temps, it_global <= a.value_warmup_iters, ep_stats)
         train_sec = time.time() - t0
         ckpt = CKPT / a.run / f"epoch{epoch:02d}.pt"
         save_ckpt(policy, ckpt, {"phase": "ppo-selfplay" if selfplay else "ppo-bot", "epoch": epoch})
