@@ -11,7 +11,7 @@ import numpy as np
 from live.device import ADB, open_capture, pick_serial
 
 
-def small(im):
+def small(im: np.ndarray) -> np.ndarray:
     """Cheap 1/8-scale signed copy, so frame differences don't wrap around uint8."""
     return im[::8, ::8].astype(np.int16)
 
