@@ -22,13 +22,15 @@ import os
 import subprocess
 import sys
 import time
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 import cv2
 import numpy as np
 
 from live.calibrate import Calibration
-from live.device import ScreencapCapture, adb, pick_serial
+from live.device import CAPTURE_ERRORS, ScreencapCapture, adb, pick_serial
 from live.perception import screen_state
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -41,7 +43,7 @@ def status(state: str, msg: str) -> None:
     STATUS.parent.mkdir(exist_ok=True)
     tmp = STATUS.with_suffix(".tmp")
     tmp.write_text(json.dumps({"ts": time.time(), "state": state, "msg": msg}))
-    os.replace(tmp, STATUS)
+    tmp.replace(STATUS)
     print(f"[launcher] {state}: {msg}", flush=True)
 
 
@@ -127,7 +129,7 @@ def start_agent(cfg: dict, serial: str, dry_run: bool) -> str:
     ] + (["--dry-run"] if dry_run else [])
     (ROOT / "logs").mkdir(exist_ok=True)
     # Kept open on purpose: the detached agent inherits it as stdout and outlives this process.
-    log = open(ROOT / "logs" / "live_auto.log", "a")  # noqa: SIM115
+    log = (ROOT / "logs" / "live_auto.log").open("a")
     proc = subprocess.Popen(cmd, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
     AGENT_PID.write_text(str(proc.pid))  # mark it running at once, so a second click cannot start a duplicate
     return ckpt
@@ -166,13 +168,37 @@ def main() -> int:
         return 0
     LAUNCHER_PID.write_text(str(os.getpid()))
     try:
-        return run(a, cfg, serial, cal, m, taps, tap, cap)
+        return run(a, cfg, serial, cal, m, tap, cap)
     finally:
         LAUNCHER_PID.unlink(missing_ok=True)
 
 
-def run(a, cfg, serial, cal, m, taps, tap, cap) -> int:
-    """Drive the menus until a training match is on screen; returns the process exit code."""
+# Return values of the per-screen handlers below: CONTINUE = handled, grab the next frame;
+# NOT_MINE = this handler does not apply to the screen; any int >= 0 = exit code, stop now.
+CONTINUE, NOT_MINE = -1, None
+
+
+@dataclass
+class _Nav:
+    """Menu-navigation state carried across frames by `run`."""
+
+    a: argparse.Namespace
+    cfg: dict
+    serial: str
+    m: Matcher
+    tap: Callable[[str], None]
+    ckpt: str
+    tried_camp: int = 0
+    battle_presses: int = 0
+    menu_tapped: bool = False
+    camp_scores: tuple[float, float] = (0.0, 0.0)
+
+    def back(self) -> None:
+        adb("shell", "input", "keyevent", "KEYCODE_BACK", serial=self.serial)
+
+
+def _restart_or_start_agent(a, cfg, serial) -> str:
+    """Stop a running agent if asked to, then make sure one is running; return the checkpoint in use."""
     # The agent is also the dashboard's live feed, so keep it running through the menus. It only
     # taps while a battle is on screen, so it cannot interfere with the launcher's menu taps.
     if a.restart_agent and agent_running():
@@ -180,122 +206,158 @@ def run(a, cfg, serial, cal, m, taps, tap, cap) -> int:
         t_stop = time.time()
         while agent_running() and time.time() - t_stop < 5:
             time.sleep(0.2)
-    ckpt = cfg.get("ckpt", "?")
-    if not agent_running():
-        ckpt = start_agent(cfg, serial, a.dry_run)
+    if agent_running():
+        return cfg.get("ckpt", "?")
+    return start_agent(cfg, serial, a.dry_run)
 
+
+def _on_battle_screen(nav: _Nav, scr: dict) -> int | None:
+    # on the battle screen: river visible, or a tutorial dialog over it, or the elixir bar showing
+    # (the agent re-checks every frame before it taps, so starting it early is harmless)
+    if not (scr["arena"] or scr["dialog"] or scr["hud"]):
+        return NOT_MINE
+    if not agent_running():
+        nav.ckpt = start_agent(nav.cfg, nav.serial, nav.a.dry_run)
+    status(
+        "in_battle",
+        f"Match started. The agent ({nav.ckpt}) is playing" + (" in dry-run (no taps)." if nav.a.dry_run else "."),
+    )
+    return 0
+
+
+def _on_dialogs(nav: _Nav, img: np.ndarray) -> int | None:
+    if nav.m.has(img, "result_ok"):
+        status("menu", "Closing the last match's result screen")
+        nav.tap("result_ok")
+        time.sleep(3)
+        return CONTINUE
+    if nav.m.has(img, "training_confirm", 0.85):
+        status("menu", "Training Camp asks 'start a training match?': pressing OK (no rewards, not multiplayer)")
+        nav.tap("training_confirm_ok")
+        time.sleep(4)
+        return CONTINUE
+    return NOT_MINE
+
+
+def _on_side_menu(nav: _Nav, img: np.ndarray) -> int | None:
+    # The Training Camp entry moves down the side menu as the account unlocks more entries, so search the
+    # whole menu panel instead of one fixed strip, and tap where it was found.
+    panel = nav.cfg.get("menu_panel", [0, 250, nav.cfg["frame_size"][0], 2300])
+    camp_on, camp_xy = nav.m.locate(img, "menu_training_camp", panel)
+    camp_off, _ = nav.m.locate(img, "menu_training_camp_locked", panel)
+    nav.camp_scores = (camp_on, camp_off)
+    if max(camp_on, camp_off) < 0.8:  # side menu not open (the two button states score ~0.87 on each other)
+        return NOT_MINE
+    nav.menu_tapped = False
+    if camp_off > camp_on:
+        status(
+            "error",
+            "Training Camp is still locked in the menu. Not pressing Battle (it would start a multiplayer match).",
+        )
+        nav.back()
+        return 2
+    sx, sy = img.shape[1] / nav.cfg["frame_size"][0], img.shape[0] / nav.cfg["frame_size"][1]
+    status("menu", f"Side menu open: pressing Training Camp at ({camp_xy[0]}, {camp_xy[1]})")
+    adb("shell", "input", "tap", str(int(camp_xy[0] * sx)), str(int(camp_xy[1] * sy)), serial=nav.serial)
+    time.sleep(2.5)
+    return CONTINUE
+
+
+def _on_menu_not_found(nav: _Nav, img: np.ndarray) -> int | None:
+    if not nav.menu_tapped:
+        return NOT_MINE
+    # We pressed the menu button last time and still cannot find Training Camp. Pressing the menu button
+    # again would close the menu (open/close/open/close), so save what the open menu looks like instead.
+    nav.menu_tapped = False
+    cv2.imwrite(str(ROOT / "runs" / "launcher_menu_debug.png"), img)
+    nav.back()  # close whatever opened
+    if nav.tried_camp >= 2:
+        camp_on, camp_off = nav.camp_scores
+        status(
+            "error",
+            "Opened the side menu but could not find the Training Camp entry "
+            f"(best scores: camp {camp_on:.2f}, locked {camp_off:.2f}). Not pressing Battle. "
+            "What the menu looked like: runs/launcher_menu_debug.png",
+        )
+        return 2
+    time.sleep(1.5)  # then retry
+    return CONTINUE
+
+
+def _on_home(nav: _Nav, img: np.ndarray) -> int | None:
+    if not nav.m.has(img, "home_nav"):
+        return NOT_MINE
+    if nav.m.has(img, "training_banner"):
+        if nav.battle_presses >= 3:
+            status(
+                "error",
+                "Pressed Battle 3 times and no match started. "
+                "The game's tutorial probably wants another step first "
+                "(follow the pointing hand on the phone, e.g. upgrade a card), then press Start match again.",
+            )
+            return 2
+        nav.battle_presses += 1
+        status("menu", "Home screen with the Training Progress banner: pressing Battle (a training match)")
+        nav.tap("battle_button")
+        time.sleep(4)
+        return CONTINUE
+    # Tutorial finished: Battle now means multiplayer. Use Training Camp from the menu instead.
+    if nav.tried_camp >= 4:
+        cv2.imwrite(str(ROOT / "runs" / "launcher_debug.png"), img)
+        camp_on, camp_off = nav.camp_scores
+        status(
+            "error",
+            "Opened the menu 4 times but no training match started. Not pressing Battle. Check the phone "
+            f"(scores: camp {camp_on:.2f}, locked {camp_off:.2f}; screenshot in runs/launcher_debug.png).",
+        )
+        return 2
+    nav.tried_camp += 1
+    status("menu", "No training banner, so not pressing Battle. Opening the side menu for Training Camp")
+    nav.tap("menu_button")
+    nav.menu_tapped = True
+    time.sleep(2)
+    return CONTINUE
+
+
+def _on_other_tab(nav: _Nav, img: np.ndarray) -> int | None:
+    if not nav.m.has(img, "nav_battle_tab", 0.8):
+        return NOT_MINE
+    status("menu", "Another menu tab is open: switching to the Battle tab (the home screen)")
+    nav.tap("nav_battle_tab")
+    time.sleep(2.5)
+    return CONTINUE
+
+
+def run(a, cfg, serial, cal, m, tap, cap) -> int:
+    """Drive the menus until a training match is on screen; returns the process exit code."""
+    nav = _Nav(a=a, cfg=cfg, serial=serial, m=m, tap=tap, ckpt=_restart_or_start_agent(a, cfg, serial))
     status("opening", "Opening Clash Royale on the phone")
     adb("shell", "input", "keyevent", "KEYCODE_WAKEUP", serial=serial)
     adb("shell", "am", "start", "-n", cfg["activity"], serial=serial)
+    handlers = (_on_dialogs, _on_side_menu, _on_menu_not_found, _on_home, _on_other_tab)
     t_end = time.time() + a.timeout
-    tried_camp = battle_presses = 0
-    menu_tapped = False
+    img = None
     while time.time() < t_end:
         try:
             img = cap.grab()
-        except Exception as e:
+        except CAPTURE_ERRORS as e:
             status("waiting", f"Could not read the screen yet ({e})")
             time.sleep(1)
             continue
         c = cal if tuple(cal.size) == (img.shape[1], img.shape[0]) else cal.scaled_to(img.shape[1], img.shape[0])
-        scr = screen_state(img, c, cfg.get("tutorial_dialog_roi"))
-        # on the battle screen: river visible, or a tutorial dialog over it, or the elixir bar showing
-        # (the agent re-checks every frame before it taps, so starting it early is harmless)
-        if scr["arena"] or scr["dialog"] or scr["hud"]:
-            if not agent_running():
-                ckpt = start_agent(cfg, serial, a.dry_run)
-            status(
-                "in_battle",
-                f"Match started. The agent ({ckpt}) is playing" + (" in dry-run (no taps)." if a.dry_run else "."),
-            )
-            return 0
-        if m.has(img, "result_ok"):
-            status("menu", "Closing the last match's result screen")
-            tap("result_ok")
-            time.sleep(3)
-            continue
-        if m.has(img, "training_confirm", 0.85):
-            status("menu", "Training Camp asks 'start a training match?': pressing OK (no rewards, not multiplayer)")
-            tap("training_confirm_ok")
-            time.sleep(4)
-            continue
-        # The Training Camp entry moves down the side menu as the account unlocks more entries, so search the
-        # whole menu panel instead of one fixed strip, and tap where it was found.
-        panel = cfg.get("menu_panel", [0, 250, cfg["frame_size"][0], 2300])
-        camp_on, camp_xy = m.locate(img, "menu_training_camp", panel)
-        camp_off, _ = m.locate(img, "menu_training_camp_locked", panel)
-        if max(camp_on, camp_off) >= 0.8:  # the side menu is open (the two button states score ~0.87 on each other)
-            menu_tapped = False
-            if camp_off > camp_on:
-                status(
-                    "error",
-                    "Training Camp is still locked in the menu. "
-                    "Not pressing Battle (it would start a multiplayer match).",
-                )
-                adb("shell", "input", "keyevent", "KEYCODE_BACK", serial=serial)
-                return 2
-            sx, sy = img.shape[1] / cfg["frame_size"][0], img.shape[0] / cfg["frame_size"][1]
-            status("menu", f"Side menu open: pressing Training Camp at ({camp_xy[0]}, {camp_xy[1]})")
-            adb("shell", "input", "tap", str(int(camp_xy[0] * sx)), str(int(camp_xy[1] * sy)), serial=serial)
-            time.sleep(2.5)
-            continue
-        if menu_tapped:
-            # We pressed the menu button last time and still cannot find Training Camp. Pressing the menu button
-            # again would close the menu (open/close/open/close), so save what the open menu looks like instead.
-            menu_tapped = False
-            cv2.imwrite(str(ROOT / "runs" / "launcher_menu_debug.png"), img)
-            if tried_camp >= 2:
-                adb("shell", "input", "keyevent", "KEYCODE_BACK", serial=serial)
-                status(
-                    "error",
-                    "Opened the side menu but could not find the Training Camp entry "
-                    f"(best scores: camp {camp_on:.2f}, locked {camp_off:.2f}). Not pressing Battle. "
-                    "What the menu looked like: runs/launcher_menu_debug.png",
-                )
-                return 2
-            adb("shell", "input", "keyevent", "KEYCODE_BACK", serial=serial)  # close whatever opened, then retry
-            time.sleep(1.5)
-            continue
-        if m.has(img, "home_nav"):
-            if m.has(img, "training_banner"):
-                if battle_presses >= 3:
-                    status(
-                        "error",
-                        "Pressed Battle 3 times and no match started. "
-                        "The game's tutorial probably wants another step first "
-                        "(follow the pointing hand on the phone, e.g. upgrade a card), then press Start match again.",
-                    )
-                    return 2
-                battle_presses += 1
-                status("menu", "Home screen with the Training Progress banner: pressing Battle (a training match)")
-                tap("battle_button")
-                time.sleep(4)
-                continue
-            # Tutorial finished: Battle now means multiplayer. Use Training Camp from the menu instead.
-            if tried_camp >= 4:
-                cv2.imwrite(str(ROOT / "runs" / "launcher_debug.png"), img)
-                status(
-                    "error",
-                    "Opened the menu 4 times but no training match started. Not pressing Battle. Check the phone "
-                    f"(scores: camp {camp_on:.2f}, locked {camp_off:.2f}; screenshot in runs/launcher_debug.png).",
-                )
-                return 2
-            tried_camp += 1
-            status("menu", "No training banner, so not pressing Battle. Opening the side menu for Training Camp")
-            tap("menu_button")
-            menu_tapped = True
-            time.sleep(2)
-            continue
-        if m.has(img, "nav_battle_tab", 0.8):
-            status("menu", "Another menu tab is open: switching to the Battle tab (the home screen)")
-            tap("nav_battle_tab")
-            time.sleep(2.5)
-            continue
-        status("waiting", "Waiting for a screen I recognise (loading, or a pop-up I won't press)")
-        time.sleep(1)
-    # `img` is unbound if no frame was ever grabbed; the debug screenshot is optional anyway.
-    with contextlib.suppress(NameError, cv2.error):
-        cv2.imwrite(str(ROOT / "runs" / "launcher_debug.png"), img)
+        result = _on_battle_screen(nav, screen_state(img, c, cfg.get("tutorial_dialog_roi")))
+        for handler in handlers:
+            if result is not NOT_MINE:
+                break
+            result = handler(nav, img)
+        if result is NOT_MINE:
+            status("waiting", "Waiting for a screen I recognise (loading, or a pop-up I won't press)")
+            time.sleep(1)
+        elif result != CONTINUE:
+            return result
+    if img is not None:  # the debug screenshot is optional
+        with contextlib.suppress(cv2.error):
+            cv2.imwrite(str(ROOT / "runs" / "launcher_debug.png"), img)
     status(
         "error",
         "Timed out on a screen I don't recognise (saved to runs/launcher_debug.png). "

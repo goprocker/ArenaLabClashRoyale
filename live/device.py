@@ -20,11 +20,15 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent.parent
 ADB = shutil.which("adb") or str(Path.home() / "Library/Android/sdk/platform-tools/adb")
 
+# What a failed frame grab can raise: empty/short screencap (RuntimeError), adb timeout
+# (SubprocessError), a truncated buffer (ValueError, struct.error) or a bad colour conversion (cv2.error).
+CAPTURE_ERRORS = (RuntimeError, OSError, ValueError, struct.error, cv2.error, subprocess.SubprocessError)
+
 
 def adb(*args: str, serial: str | None = None, timeout: float = 10, binary: bool = False) -> str | bytes:
     """Run one adb command and return its stdout (decoded text, or raw bytes if ``binary``)."""
     cmd = [ADB] + (["-s", serial] if serial else []) + list(args)
-    out = subprocess.run(cmd, capture_output=True, timeout=timeout)
+    out = subprocess.run(cmd, capture_output=True, timeout=timeout, check=False)  # callers inspect stdout
     return out.stdout if binary else out.stdout.decode(errors="replace")
 
 
@@ -86,7 +90,7 @@ class ScrcpyCapture:
         server = self._find_server()
         if not server:
             raise RuntimeError("scrcpy-server not found (brew install scrcpy)")
-        version = subprocess.run(["scrcpy", "--version"], capture_output=True, text=True).stdout.split()[1]
+        version = subprocess.run(["scrcpy", "--version"], capture_output=True, text=True, check=True).stdout.split()[1]
         self.serial = serial
         adb("push", server, "/data/local/tmp/scrcpy-server.jar", serial=serial)
         adb("forward", f"tcp:{port}", "localabstract:scrcpy", serial=serial)
@@ -193,7 +197,8 @@ def open_capture(serial: str, prefer: str = "auto") -> ScrcpyCapture | Screencap
     if prefer in ("auto", "scrcpy") and shutil.which("scrcpy"):
         try:
             return ScrcpyCapture(serial)
-        except Exception as e:  # fall back, but say why
+        # Fall back, but say why. ImportError: PyAV missing; IndexError: odd `scrcpy --version` output.
+        except (RuntimeError, OSError, ImportError, IndexError, ValueError, subprocess.SubprocessError) as e:
             print(f"[capture] scrcpy unavailable ({e}); falling back to adb screencap")
     return ScreencapCapture(serial)
 
@@ -215,7 +220,7 @@ class Tapper:
             self.p.stdin.write("exit\n")
             self.p.stdin.flush()
             self.p.wait(timeout=2)
-        except Exception:
+        except (OSError, ValueError, subprocess.TimeoutExpired):  # pipe gone or shell hung
             self.p.kill()
 
 

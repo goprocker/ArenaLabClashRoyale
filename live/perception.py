@@ -263,6 +263,51 @@ class Perceiver:
         self.gone_since = {"my": [None, None], "enemy": [None, None]}
         self.tracker = DeckTracker(self.deck)
 
+    @staticmethod
+    def _badge_units(img: np.ndarray, cal: Calibration) -> list[dict]:
+        """Enemy troops from their crimson level badges, used when no trained detector is available.
+
+        The badge gives a position but not the troop type. Reported as Knights, any 3-4 troops look worth
+        a Fireball and the policy burns ~30% of its elixir on spells against cheap goblins. So: report a
+        cheap ground troop, unless 5+ are bunched within 2.5 tiles, where a spell really is a good trade.
+        """
+        units = [dict(u, label="enemy troop") for u in detect_badges(img, cal) if u["side"] == "enemy"]
+        units = units[:MAX_BADGE_UNITS]
+        if units:
+            pts = np.array([(u["x"], u["y"]) for u in units])
+            for u in units:
+                close = int((np.hypot(pts[:, 0] - u["x"], pts[:, 1] - u["y"]) <= BUNCH_RADIUS_TILES).sum()) - 1
+                u["card"] = "knight" if close >= BUNCH_MIN_NEIGHBOURS else "skeletons"
+        return units
+
+    def _update_towers_from_hud(self, img: np.ndarray, cal: Calibration) -> None:
+        """Read tower HP bars and princess-tower roofs; a destroyed tower stays destroyed for the match."""
+        now = time.time()
+        for side in ("my", "enemy"):
+            for k in range(3):
+                if self.towers[side][k] <= 0:
+                    continue
+                hp = tower_bar_hp(img, cal, side, k)
+                if hp is not None:
+                    self.towers[side][k] = hp
+                if k >= 2:  # only princess towers (0, 1) have a roof check
+                    continue
+                # princess tower gone? its roof colour disappears (must hold for a while)
+                if tower_roof(img, cal, side, k) < ROOF_GONE_FRAC[side]:
+                    self.gone_since[side][k] = self.gone_since[side][k] or now
+                    if now - self.gone_since[side][k] > ROOF_GONE_HOLD_S:
+                        self.towers[side][k] = 0.0
+                else:
+                    self.gone_since[side][k] = None
+
+    def _update_towers_from_detector(self, towers_det: list[dict]) -> None:
+        """A detector that sees towers can also tell us which ones are gone."""
+        for side in ("my", "enemy"):
+            for k, (tx, ty) in enumerate(TOWER_POS[side]):
+                seen = any(np.hypot(d["x"] - tx, d["y"] - ty) < 2.5 for d in towers_det)
+                if not seen and self.towers[side][k] < 0.25:
+                    self.towers[side][k] = 0.0
+
     def __call__(self, img: np.ndarray) -> dict:
         """Perceive one frame; the result also carries the resolution-matched calibration as "cal"."""
         cal = (
@@ -283,41 +328,11 @@ class Perceiver:
         # tutorial dialogs otherwise produce junk tower values and phantom troops.
         hud = screen_state(img, cal)["hud"]
         if hud and not self.units.ok:
-            # no trained detector: enemy troops from their crimson level badges (positions only)
-            units = [dict(u, label="enemy troop") for u in detect_badges(img, cal) if u["side"] == "enemy"]
-            units = units[:MAX_BADGE_UNITS]
-            # The badge gives a position but not the troop type. Reported as Knights, any 3-4 troops
-            # look worth a Fireball and the policy burns ~30% of its elixir on spells against cheap
-            # goblins. So: report a cheap ground troop, unless 5+ are bunched within 2.5 tiles, where
-            # a spell really is a good trade.
-            if units:
-                pts = np.array([(u["x"], u["y"]) for u in units])
-                for u in units:
-                    close = int((np.hypot(pts[:, 0] - u["x"], pts[:, 1] - u["y"]) <= BUNCH_RADIUS_TILES).sum()) - 1
-                    u["card"] = "knight" if close >= BUNCH_MIN_NEIGHBOURS else "skeletons"
+            units = self._badge_units(img, cal)
         if hud:
-            now = time.time()
-            for side in ("my", "enemy"):
-                for k in range(3):
-                    if self.towers[side][k] <= 0:
-                        continue  # a destroyed tower stays destroyed for the rest of the match
-                    hp = tower_bar_hp(img, cal, side, k)
-                    if hp is not None:
-                        self.towers[side][k] = hp
-                    if k < 2:  # princess tower gone? its roof colour disappears (must hold for a while)
-                        if tower_roof(img, cal, side, k) < ROOF_GONE_FRAC[side]:
-                            self.gone_since[side][k] = self.gone_since[side][k] or now
-                            if now - self.gone_since[side][k] > ROOF_GONE_HOLD_S:
-                                self.towers[side][k] = 0.0
-                        else:
-                            self.gone_since[side][k] = None
-        # A detector that sees towers can also tell us which ones are gone.
+            self._update_towers_from_hud(img, cal)
         if towers_det:
-            for side in ("my", "enemy"):
-                for k, (tx, ty) in enumerate(TOWER_POS[side]):
-                    seen = any(np.hypot(d["x"] - tx, d["y"] - ty) < 2.5 for d in towers_det)
-                    if not seen and self.towers[side][k] < 0.25:
-                        self.towers[side][k] = 0.0
+            self._update_towers_from_detector(towers_det)
         return {
             "elixir": elixir,
             "hand": hand,
