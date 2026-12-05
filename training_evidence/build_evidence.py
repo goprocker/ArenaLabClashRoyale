@@ -63,7 +63,7 @@ plt.rcParams.update(
 
 def sha256(path: Path) -> str:
     h = hashlib.sha256()
-    with open(path, "rb") as f:
+    with Path(path).open("rb") as f:
         for block in iter(lambda: f.read(1 << 20), b""):
             h.update(block)
     return h.hexdigest()
@@ -241,12 +241,14 @@ rows = [
     "| File | Bytes | Modified (local) | SHA-256 (first 16 hex; full value in manifest.json) |",
     "|---|---:|---|---|",
 ]
-for e in [ds, *checkpoints, *logs]:
-    rows.append(f"| `{e['path']}` | {e['size_bytes']:,} | {e['mtime'][:19].replace('T', ' ')} | `{e['sha256'][:16]}` |")
+rows.extend(
+    f"| `{e['path']}` | {e['size_bytes']:,} | {e['mtime'][:19].replace('T', ' ')} | `{e['sha256'][:16]}` |"
+    for e in [ds, *checkpoints, *logs]
+)
 (OUT / "manifest_table.md").write_text("\n".join(rows) + "\n")
 
 # ------------------------------------------------------------------ charts
-with open(ROOT / "runs/metrics.jsonl") as f:
+with (ROOT / "runs/metrics.jsonl").open() as f:
     M = [json.loads(line) for line in f]
 FE = json.loads((ROOT / "runs/final_eval.json").read_text())
 bc_rows = [r for r in M if r["phase"] == "bc"]

@@ -51,11 +51,12 @@ def download(dataset: str, key: str) -> Path:
     y = (out / "data.yaml").read_text().splitlines()
     fixed = []
     for ln in y:
+        line = ln
         for split in ("train", "val", "test"):
             if ln.startswith(f"{split}:"):
                 sub = "valid" if split == "val" else split
-                ln = f"{split}: {out / sub / 'images'}"
-        fixed.append(ln)
+                line = f"{split}: {out / sub / 'images'}"
+        fixed.append(line)
     (out / "data.yaml").write_text("\n".join(fixed) + "\n")
     return out
 

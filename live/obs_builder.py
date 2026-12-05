@@ -118,8 +118,7 @@ def build_obs(p: dict[str, Any]) -> np.ndarray:
             if hp > 0:
                 x, y = TOWER_POS[side_name][k]
                 ents.append((KING_ID if k == 2 else PRINCESS_ID, 0 if side_name == "my" else 1, x, y, hp))
-    for u in p["units"]:
-        ents.append((CARD_INDEX[u["card"]], 0 if u["side"] == "my" else 1, u["x"], u["y"], u["hp"]))
+    ents.extend((CARD_INDEX[u["card"]], 0 if u["side"] == "my" else 1, u["x"], u["y"], u["hp"]) for u in p["units"])
     for i, (t, s, x, y, hp) in enumerate(ents[:MAX_ENTITIES]):
         obs[i * ENT_FEATS : (i + 1) * ENT_FEATS] = (t, s, x / COLS, y / ROWS, hp, 1)
     t = p["time"]

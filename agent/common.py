@@ -38,7 +38,7 @@ def log_metrics(row: dict[str, Any]) -> None:
     """Append one JSON row (with a timestamp) to runs/metrics.jsonl."""
     RUNS.mkdir(exist_ok=True)
     row = {"ts": time.time(), **row}
-    with open(METRICS, "a") as f:
+    with METRICS.open("a") as f:
         f.write(json.dumps(row) + "\n")
 
 

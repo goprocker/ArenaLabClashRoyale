@@ -33,7 +33,7 @@ st.set_page_config(page_title="CR Agent dashboard", page_icon="🎯", layout="wi
 
 
 @st.cache_data(show_spinner=False)
-def _cached_jsonl(path: str, mtime: float) -> list[dict]:
+def _cached_jsonl(path: str, mtime: float) -> list[dict]:  # noqa: ARG001 - mtime is the cache key
     """Parse a JSON-lines file once per modification time instead of on every rerun."""
     return data.read_jsonl(Path(path))
 
@@ -259,7 +259,7 @@ def _start_match() -> None:
     """Launch the phone match runner in the background; its output goes to logs/launcher.log."""
     (ROOT / "logs").mkdir(exist_ok=True)
     # The child inherits the file descriptor, so the parent can close its handle right away.
-    with open(ROOT / "logs" / "launcher.log", "a") as log:
+    with (ROOT / "logs" / "launcher.log").open("a") as log:
         subprocess.Popen(
             [sys.executable, "-u", "-m", "live.launcher"],
             cwd=ROOT,
