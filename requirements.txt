@@ -5,7 +5,7 @@ numpy==2.5.5
 pandas==3.1.2
 matplotlib==3.11.2
 streamlit==1.68.0
-altair==6.3.0
+altair==6.4.0
 # live play on an Android phone (screen capture, perception, taps)
 opencv-python==5.1.0.95
 pillow==13.0.0
