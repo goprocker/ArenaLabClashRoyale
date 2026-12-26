@@ -1,6 +1,6 @@
 # Runtime dependencies, pinned to the versions used for the shipped training run and evaluations
 # (Python 3.14, macOS / Apple Silicon; CI also runs them on Linux).
-torch==2.15.0
+torch==2.16.0
 numpy==2.5.5
 pandas==3.1.2
 matplotlib==3.11.2
